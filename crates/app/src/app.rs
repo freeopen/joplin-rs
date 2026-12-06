@@ -587,9 +587,10 @@ impl AppState {
         }
     }
 
-    /// Apply a global search query from the search dialog (⌘⌥F). A blank query
-    /// clears the filter (showing the selected notebook's notes). Runs the
-    /// search immediately and closes the dialog.
+    /// Apply a global search query from the search dialog (⌘F). A blank query
+    /// clears the filter (showing the selected notebook's notes). A non-empty
+    /// query searches every notebook, matching both titles and bodies. Runs
+    /// the search immediately and closes the dialog.
     pub fn apply_search(&mut self, query: &str) {
         self.end_edit();
         self.search = query.trim().to_string();
@@ -604,9 +605,10 @@ impl AppState {
                 .notes(self.selected_folder.as_deref().unwrap_or(""), true)
                 .unwrap_or_default()
         } else {
-            // Search honours the selected notebook too.
+            // Global search spans every notebook; the selected notebook only
+            // scopes the unfiltered list.
             let opts = joplin_rs_core::storage::SearchOptions {
-                folder_id: self.selected_folder.clone(),
+                folder_id: None,
                 ..Default::default()
             };
             let hits = self
@@ -1895,6 +1897,47 @@ mod tests {
             shown.contains(&a) && shown.contains(&b),
             "all notes shown after clearing: {shown:?}"
         );
+    }
+
+    /// ⌘F searches every notebook and matches both the title and the body,
+    /// even while another notebook is selected.
+    #[test]
+    fn apply_search_spans_notebooks_and_fields() {
+        let mut state =
+            AppState::build(Storage::open_in_memory().unwrap(), Config::default()).unwrap();
+        let selected = state.storage.create_folder("Selected").unwrap();
+        let other = state.storage.create_folder("Other").unwrap();
+        let title_hit = state
+            .storage
+            .create_note(&other, "Quarterly Roadmap")
+            .unwrap();
+        let body_hit = state.storage.create_note(&other, "Meeting notes").unwrap();
+        state
+            .storage
+            .update_note(&body_hit, "Meeting notes", "we discussed the roadmap")
+            .unwrap();
+        let miss = state
+            .storage
+            .create_note(&selected, "Grocery list")
+            .unwrap();
+        state.selected_folder = Some(selected.clone());
+        state.refresh_lists();
+
+        state.apply_search("roadmap");
+        let ids: Vec<_> = state
+            .notes
+            .iter()
+            .filter_map(|n| n.props["id"].as_str().map(str::to_string))
+            .collect();
+        assert!(
+            ids.contains(&title_hit),
+            "title match across notebooks: {ids:?}"
+        );
+        assert!(
+            ids.contains(&body_hit),
+            "body match across notebooks: {ids:?}"
+        );
+        assert!(!ids.contains(&miss), "non-matching note hidden: {ids:?}");
     }
 
     /// Context-menu protection toggle: without a reading password it opens the

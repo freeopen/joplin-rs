@@ -17,11 +17,12 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::base::input::CursorShape;
+use gpui_kit::base::{RangeHighlight, TextView, TextViewState};
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     dialog::{DialogAction, DialogFooter},
@@ -58,6 +59,7 @@ gpui_kit::actions!(
         FocusNotes,
         FocusBody,
         FindInNote,
+        FindNextInNote,
         GlobalSearch,
         ToggleEdit,
         Quit,
@@ -80,9 +82,10 @@ fn register(cx: &mut App) {
         KeyBinding::new("cmd-2", FocusBody, None),
         KeyBinding::new("cmd-3", FocusNotes, None),
         KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-f", FindInNote, None),
+        KeyBinding::new("cmd-f", GlobalSearch, None),
+        KeyBinding::new("cmd-g", FindNextInNote, None),
         KeyBinding::new("cmd-e", ToggleEdit, None),
-        KeyBinding::new("cmd-alt-f", GlobalSearch, None),
+        KeyBinding::new("cmd-alt-f", FindInNote, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
     ];
     #[cfg(not(target_os = "macos"))]
@@ -94,12 +97,27 @@ fn register(cx: &mut App) {
         KeyBinding::new("ctrl-2", FocusBody, None),
         KeyBinding::new("ctrl-3", FocusNotes, None),
         KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("ctrl-f", FindInNote, None),
+        KeyBinding::new("ctrl-f", GlobalSearch, None),
+        KeyBinding::new("ctrl-g", FindNextInNote, None),
         KeyBinding::new("ctrl-e", ToggleEdit, None),
-        KeyBinding::new("ctrl-alt-f", GlobalSearch, None),
+        KeyBinding::new("ctrl-alt-f", FindInNote, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
     ];
     cx.bind_keys(bindings);
+    // Text inputs bind Cmd/Ctrl-F to their own find panel. Re-register the
+    // app-wide search on the same `Input` context (after `gpui_kit::init`)
+    // so the shortcut always means "search all notes", even while the title
+    // or the note editor holds focus.
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-f", GlobalSearch, Some("Input")),
+        KeyBinding::new("cmd-g", FindNextInNote, Some("Input")),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-f", GlobalSearch, Some("Input")),
+        KeyBinding::new("ctrl-g", FindNextInNote, Some("Input")),
+    ]);
     // Fallback quit for when no view handles the action (the view normally
     // intercepts Quit to sync pending changes first and stops propagation).
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -134,8 +152,9 @@ fn install_menus(cx: &mut App) {
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
             MenuItem::separator(),
-            MenuItem::action("Find in Note", FindInNote),
             MenuItem::action("Search All Notes", GlobalSearch),
+            MenuItem::action("Find Next in Note", FindNextInNote),
+            MenuItem::action("Find in Note", FindInNote),
         ]),
         Menu::new("View").items(vec![
             MenuItem::action("Toggle Notebooks", ToggleNotebooks),
@@ -157,8 +176,9 @@ fn install_menus(cx: &mut App) {
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
             MenuItem::separator(),
-            MenuItem::action("Find in Note", FindInNote),
             MenuItem::action("Search All Notes", GlobalSearch),
+            MenuItem::action("Find Next in Note", FindNextInNote),
+            MenuItem::action("Find in Note", FindInNote),
         ]),
         Menu::new("View").items(vec![
             MenuItem::action("Toggle Notebooks", ToggleNotebooks),
@@ -225,6 +245,19 @@ struct PreviewAnchor {
     screen_fraction: f32,
 }
 
+/// A `:s///c` substitution waiting for a y/n/a/q/l answer.
+#[derive(Debug, Clone)]
+struct PendingSubstitute {
+    spec: vim::SubSpec,
+    /// Matches in document order, as byte ranges of the text when the
+    /// confirmation started.
+    matches: Vec<std::ops::Range<usize>>,
+    index: usize,
+    /// Cumulative byte-length change from already applied replacements.
+    delta: isize,
+    replaced: usize,
+}
+
 /// The root view; owns the framework-agnostic state as an entity sibling.
 pub struct NoteBrowser {
     state: Entity<AppState>,
@@ -241,10 +274,6 @@ pub struct NoteBrowser {
     /// Note editor fields (title single-line, body multi-line).
     title_edit: Entity<InputState>,
     note_edit: Entity<TextareaState>,
-    /// ⌘F was pressed from preview mode: the editor element only renders on the
-    /// next frame, so the focus + `Search` dispatch is deferred to the tick
-    /// (a synchronous dispatch lands before the textarea exists and is dropped).
-    pending_find: bool,
     /// New/rename notebook name field.
     nb_input: Entity<InputState>,
     /// Scroll handles backing the list scrollbars.
@@ -258,6 +287,7 @@ pub struct NoteBrowser {
     /// Guard: only auto-focus a dialog's first field once per opening.
     rp_dialog_focused: Rc<Cell<bool>>,
     e2ee_dialog_focused: Rc<Cell<bool>>,
+    search_dialog_focused: Rc<Cell<bool>>,
     /// Last seen `prot_gate_epoch`: when AppState bumps it a protected note
     /// (re)locked, and the persistent gate field must be cleared so a
     /// re-opened gate never shows or reuses the previous password.
@@ -300,6 +330,18 @@ pub struct NoteBrowser {
     pending_preview_anchor: Option<PreviewAnchor>,
     /// Note id the preview scroll belongs to; switching notes resets it.
     preview_note: Option<String>,
+    /// Render state for the preview body, kept here so ⌘G can paint match
+    /// highlights and reveal a line.
+    preview_text: Entity<TextViewState>,
+    /// Body last seeded into `preview_text` (avoids re-parsing every frame).
+    preview_body_seeded: String,
+    /// Query used by the last in-note find (`⌘G`/Find in Note).
+    in_note_query: String,
+    /// Next match index in the editor for the current `in_note_query`.
+    in_note_index: usize,
+    /// Matches of `in_note_query` in the preview's rendered text.
+    preview_matches: Vec<std::ops::Range<usize>>,
+    preview_match_index: usize,
     /// Ticks spent waiting for the preview layout before giving up.
     preview_retry: u32,
     /// Caret position captured when edit mode was left; consumed when edit
@@ -309,6 +351,11 @@ pub struct NoteBrowser {
     /// requested immediately and retried once from the tick if the mount race
     /// lost the focus.
     pending_body_focus: bool,
+    /// A protected note locked: move focus into the password gate on the next
+    /// tick, once the gate element has been rendered.
+    pending_gate_focus: bool,
+    /// Interactive `:s///c` waiting for the next y/n/a/q/l key.
+    pending_substitute: Option<PendingSubstitute>,
     /// Settings dialog input fields.
     set_url: Entity<InputState>,
     set_user: Entity<InputState>,
@@ -399,11 +446,12 @@ impl NoteBrowser {
         });
         let title_edit = cx.new(|cx| InputState::new(window, cx).placeholder("标题"));
         let note_edit = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Markdown 正文…")
-                // Enables the in-editor find panel opened by ⌘F (FindInNote).
-                .searchable(true)
+            // The app owns find/replace: ⌘F opens global search and ⌘G drives
+            // in-note matching through `set_search_query` + `set_selected_range`.
+            // The built-in panel's ⌘F binding would otherwise shadow them.
+            TextareaState::new(window, cx).placeholder("Markdown 正文…")
         });
+        let preview_text = cx.new(|cx| TextViewState::markdown("", cx));
         let nb_input = cx.new(|cx| InputState::new(window, cx).placeholder("笔记本名称"));
         // Settings dialog fields (webdav url / username / passwords / CA cert).
         let set_url =
@@ -628,6 +676,8 @@ impl NoteBrowser {
                                 .update(cx, |i, cx| i.set_value(title, window, cx));
                             this.note_edit
                                 .update(cx, |i, cx| i.set_value(body, window, cx));
+                            this.note_edit.update(cx, |st, cx| st.close_search(cx));
+                            this.pending_substitute = None;
                             // `set_value` collapses the caret to 0..0; put it
                             // back where the user left edit mode.
                             this.restore_editor_position(window, cx);
@@ -641,21 +691,19 @@ impl NoteBrowser {
                             this.gate_epoch_seen = epoch;
                             this.gate_input
                                 .update(cx, |input, cx| input.set_value("", window, cx));
+                            this.pending_gate_focus = true;
                         }
                         this.sync_dialog_from_state(window, cx);
-                        // Deferred in-note find (⌘F from preview mode): the
-                        // editor is mounted by now, so the panel can open.
-                        // Skip if edit mode was toggled off in the meantime
-                        // (⌘F then ⌘E within one tick): focusing the unmounted
-                        // editor would leave the window with a dead focus path.
-                        if this.pending_find {
-                            this.pending_find = false;
-                            if this.state.read(cx).editing {
-                                let handle = this.note_edit.read(cx).focus_handle(cx);
+                        if this.pending_gate_focus {
+                            this.pending_gate_focus = false;
+                            let (locked, dialog) = {
+                                let s = this.state.read(cx);
+                                (s.note_locked, s.dialog)
+                            };
+                            if locked && matches!(dialog, AppDialog::None) {
+                                let handle = this.gate_input.read(cx).focus_handle(cx);
                                 window.focus(&handle, cx);
-                                window.dispatch_action(Box::new(Search), cx);
                             }
-                            cx.notify();
                         }
                         // Restore the preview scroll position captured when
                         // edit mode was left. The preview only gets its
@@ -667,6 +715,26 @@ impl NoteBrowser {
                             this.preview_retry = 0;
                             this.edit_memory = None;
                             this.preview_scroll.set_offset(point(px(0.), px(0.)));
+                            this.in_note_query.clear();
+                            this.preview_matches.clear();
+                            this.preview_match_index = 0;
+                            this.preview_text
+                                .update(cx, |st, cx| st.clear_range_highlights(cx));
+                        }
+                        // Keep the managed preview state in step with the
+                        // loaded body (note switches, sync/decrypt reloads).
+                        if !this.state.read(cx).editing {
+                            let body = this.state.read(cx).note_body.clone();
+                            if body != this.preview_body_seeded {
+                                this.preview_body_seeded = body.clone();
+                                this.preview_text
+                                    .update(cx, |st, cx| st.set_text(&body, cx));
+                                this.preview_text
+                                    .update(cx, |st, cx| st.clear_range_highlights(cx));
+                                this.in_note_query.clear();
+                                this.preview_matches.clear();
+                                this.preview_match_index = 0;
+                            }
                         }
                         // The preview was just mounted; focus may have been
                         // lost while the editor element unmounted. Retry once
@@ -740,7 +808,6 @@ impl NoteBrowser {
             e2ee_input,
             title_edit,
             note_edit,
-            pending_find: false,
             nb_input,
             notebook_scroll: ScrollHandle::new(),
             note_scroll: ScrollHandle::new(),
@@ -748,6 +815,7 @@ impl NoteBrowser {
             pending_dialog: AppDialog::None,
             rp_dialog_focused: Rc::new(Cell::new(false)),
             e2ee_dialog_focused: Rc::new(Cell::new(false)),
+            search_dialog_focused: Rc::new(Cell::new(false)),
             gate_epoch_seen: 0,
             notebooks_focus: cx.focus_handle(),
             notes_focus: cx.focus_handle(),
@@ -765,9 +833,17 @@ impl NoteBrowser {
             preview_scroll: ScrollHandle::new(),
             pending_preview_anchor: None,
             preview_note: None,
+            preview_text,
+            preview_body_seeded: String::new(),
+            in_note_query: String::new(),
+            in_note_index: 0,
+            preview_matches: Vec::new(),
+            preview_match_index: 0,
             preview_retry: 0,
             edit_memory: None,
             pending_body_focus: false,
+            pending_gate_focus: false,
+            pending_substitute: None,
             set_url,
             set_user,
             set_pw,
@@ -964,43 +1040,164 @@ impl NoteBrowser {
         });
     }
 
-    /// Open the global search dialog (⌘⌥F): type a query, Enter runs it.
+    /// Open the global search dialog (⌘F): type a query, Enter runs it
+    /// across every notebook (titles and bodies).
     fn global_search(&mut self, _: &GlobalSearch, window: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |s, _| s.dialog = AppDialog::Search);
         self.sync_dialog_from_state(window, cx);
         cx.notify();
     }
 
-    /// Find within the current note. In edit mode the textarea's own built-in
-    /// find panel opens on the “Search” action; from preview we switch to
-    /// edit mode first (per the agreed design).
+    /// A focused input whose own search panel is disabled propagates `Search`
+    /// instead of consuming Cmd/Ctrl-F; treat it as the app-wide search.
+    fn propagated_search(&mut self, _: &Search, window: &mut Window, cx: &mut Context<Self>) {
+        self.global_search(&GlobalSearch, window, cx);
+    }
+
+    /// Query used by ⌘G / Find in Note: the ⌘F search term. Empty means the
+    /// shortcut does nothing.
+    fn in_note_find_query(&self, cx: &App) -> Option<String> {
+        let query = self.state.read(cx).search.trim().to_string();
+        (!query.is_empty()).then_some(query)
+    }
+
+    /// Start a fresh in-note search (Find in Note, ⌘⌥F): select the first
+    /// match of the current ⌘F query.
     fn find_in_note(&mut self, _: &FindInNote, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.read(cx).can_edit() {
+        let Some(query) = self.in_note_find_query(cx) else {
+            return;
+        };
+        self.in_note_find(query, false, window, cx);
+    }
+
+    /// ⌘G: advance to the next match of the current ⌘F query in this note.
+    /// With no search term it does nothing.
+    fn find_next_in_note(
+        &mut self,
+        _: &FindNextInNote,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(query) = self.in_note_find_query(cx) else {
+            return;
+        };
+        self.in_note_find(query, true, window, cx);
+    }
+
+    fn in_note_find(
+        &mut self,
+        query: String,
+        advance: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (blocked, editing) = {
+            let s = self.state.read(cx);
+            (
+                s.selected_note.is_none()
+                    || s.note_locked
+                    || s.selected_note_encrypted
+                    || !matches!(s.dialog, AppDialog::None),
+                s.editing,
+            )
+        };
+        if blocked {
             return;
         }
-        if !self.state.read(cx).editing {
-            self.state.update(cx, |s, _| s.begin_edit());
-            self.sync_vim_cursor_shape(cx);
-            let (title, body) = {
-                let s = self.state.read(cx);
-                (s.edit_title.clone(), s.edit_body.clone())
-            };
-            self.title_edit
-                .update(cx, |i, cx| i.set_value(title, window, cx));
-            self.note_edit
-                .update(cx, |i, cx| i.set_value(body, window, cx));
-            self.edit_epoch_seen = self.state.read(cx).edit_epoch;
-            self.restore_editor_position(window, cx);
-            // The editor element is only rendered on the next frame; defer the
-            // focus + Search dispatch to the tick, otherwise the action is
-            // dropped and the find panel never opens on the first ⌘F.
-            self.pending_find = true;
-            cx.notify();
+        if editing {
+            self.edit_find_next(query, advance, window, cx);
+        } else {
+            self.preview_find_next(query, advance, cx);
+        }
+    }
+
+    /// Find/advance in the editor. All matches are highlighted through the
+    /// textarea search session; the active one becomes the selection.
+    fn edit_find_next(
+        &mut self,
+        query: String,
+        advance: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.note_edit.read(cx).text().to_string();
+        let matches = find_matches(&text, &query);
+        if matches.is_empty() {
+            self.note_edit.update(cx, |st, cx| st.close_search(cx));
+            self.in_note_query = query.clone();
+            self.in_note_index = 0;
+            self.state
+                .update(cx, |s, _| s.set_status(format!("未找到：{query}")));
             return;
         }
+        let cursor = self.note_edit.read(cx).cursor();
+        let index = if advance && self.in_note_query == query {
+            (self.in_note_index + 1) % matches.len()
+        } else {
+            matches
+                .iter()
+                .position(|range| range.start >= cursor)
+                .unwrap_or(0)
+        };
+        self.in_note_query = query.clone();
+        self.in_note_index = index;
+        let target = matches[index].clone();
+        self.note_edit.update(cx, |st, cx| {
+            if !st.search_session().is_active() || st.search_session().query != query {
+                st.set_search_query(query.clone(), true, cx);
+            }
+            st.set_selected_range(target, cx);
+        });
         let handle = self.note_edit.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
-        window.dispatch_action(Box::new(Search), cx);
+        self.state.update(cx, |s, _| {
+            s.set_status(format!("{}/{} 匹配：{query}", index + 1, matches.len()))
+        });
+    }
+
+    /// Find/advance in the rendered preview, painting every match and
+    /// revealing the active one.
+    fn preview_find_next(&mut self, query: String, advance: bool, cx: &mut Context<Self>) {
+        let rendered = self.preview_text.read(cx).rendered_text();
+        let text = rendered.as_str().to_string();
+        let matches = find_matches(&text, &query);
+        if matches.is_empty() {
+            self.preview_text
+                .update(cx, |st, cx| st.clear_range_highlights(cx));
+            self.preview_matches.clear();
+            self.preview_match_index = 0;
+            self.in_note_query = query.clone();
+            self.state
+                .update(cx, |s, _| s.set_status(format!("未找到：{query}")));
+            return;
+        }
+        let index = if advance && self.in_note_query == query {
+            (self.preview_match_index + 1) % matches.len()
+        } else {
+            0
+        };
+        self.in_note_query = query.clone();
+        self.preview_match_index = index;
+        self.preview_matches = matches.clone();
+        let theme = cx.theme();
+        let active = theme.selection;
+        let passive = theme.selection.opacity(0.35);
+        let highlights: Vec<_> = matches
+            .iter()
+            .enumerate()
+            .map(|(i, range)| {
+                RangeHighlight::new(range.clone(), if i == index { active } else { passive })
+            })
+            .collect();
+        let target = matches[index].clone();
+        let count = matches.len();
+        self.preview_text.update(cx, |st, cx| {
+            let _ = st.set_range_highlights(highlights, cx);
+            let _ = st.reveal_range(target, cx);
+        });
+        self.state.update(cx, |s, _| {
+            s.set_status(format!("{}/{} 匹配：{query}", index + 1, count))
+        });
         cx.notify();
     }
 
@@ -1074,7 +1271,13 @@ impl NoteBrowser {
             "k" => self.state.update(cx, |s, _| s.move_note_cursor(-1)),
             "enter" => {
                 self.state.update(cx, |s, _| s.open_note_at_cursor());
-                self.focus_body_focus(window, cx);
+                if self.state.read(cx).note_locked {
+                    self.pending_gate_focus = true;
+                    let handle = self.gate_input.read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
+                } else {
+                    self.focus_body_focus(window, cx);
+                }
             }
             _ => return,
         }
@@ -1091,10 +1294,13 @@ impl NoteBrowser {
         // Let Cmd/Ctrl application shortcuts through untouched.
         // On non-macOS `platform` *is* Ctrl, which Vim also uses for
         // Ctrl-r/f/b/d/u, so those keys still reach the vim layer.
-        let vim_ctrl = ks.modifiers.control
-            && !ks.modifiers.alt
-            && !ks.modifiers.shift
-            && matches!(ks.key.as_str(), "r" | "f" | "b" | "d" | "u" | "v" | "q");
+        // Ctrl-F is Vim's page-down on macOS, but the app-wide search on
+        // other platforms (where Ctrl is `platform` and would otherwise be
+        // swallowed here before the keybinding runs).
+        let vim_page_key = matches!(ks.key.as_str(), "r" | "b" | "d" | "u" | "v" | "q")
+            || (cfg!(target_os = "macos") && ks.key == "f");
+        let vim_ctrl =
+            ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift && vim_page_key;
         if ks.modifiers.platform && !vim_ctrl {
             return;
         }
@@ -1125,6 +1331,12 @@ impl NoteBrowser {
         } else {
             ks.key.clone()
         };
+        if self.pending_substitute.is_some() {
+            cx.stop_propagation();
+            self.substitute_confirm_key(&key, window, cx);
+            cx.notify();
+            return;
+        }
         let ctrl = ks.modifiers.control;
         let action = {
             let mut pending = self.state.read(cx).vim_pending.clone();
@@ -1883,6 +2095,29 @@ impl NoteBrowser {
             spec.end = Some(line);
         }
         let text = self.vim_text(cx);
+        if spec.confirm {
+            let matches: Vec<_> = vim::substitute_matches(&text, &spec)
+                .into_iter()
+                .map(|(range, _)| range)
+                .collect();
+            if matches.is_empty() {
+                self.state
+                    .update(cx, |s, _| s.set_status("替换 0 处".into()));
+                return;
+            }
+            let first = matches[0].clone();
+            self.note_edit
+                .update(cx, |s, cx| s.set_selected_range(first, cx));
+            self.pending_substitute = Some(PendingSubstitute {
+                spec,
+                matches,
+                index: 0,
+                delta: 0,
+                replaced: 0,
+            });
+            self.update_substitute_prompt(cx);
+            return;
+        }
         let mut hits = vim::substitute_matches(&text, &spec);
         hits.reverse();
         let count = hits.len();
@@ -1895,6 +2130,114 @@ impl NoteBrowser {
         self.state.update(cx, |s, _| {
             s.set_status(format!("替换 {count} 处"));
         });
+    }
+
+    fn update_substitute_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_substitute.as_ref() else {
+            return;
+        };
+        let status = format!(
+            "替换? (y/n/a/q/l)  {}/{}{}",
+            pending.index + 1,
+            pending.matches.len(),
+            if pending.replaced > 0 {
+                format!("，已替换 {}", pending.replaced)
+            } else {
+                String::new()
+            }
+        );
+        self.state.update(cx, |s, _| s.set_status(status));
+    }
+
+    /// Answer one `:s///c` prompt key. Returns true when the key was consumed.
+    fn substitute_confirm_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending_substitute.is_none() {
+            return false;
+        }
+        match key {
+            "y" | "n" | "a" | "q" | "l" | "escape" => {}
+            _ => return true, // swallow everything else while confirming
+        }
+        let Some(mut pending) = self.pending_substitute.take() else {
+            return true;
+        };
+        let len = pending.matches.len();
+        let finish = |this: &mut Self, pending: PendingSubstitute, cx: &mut Context<Self>| {
+            this.state.update(cx, |s, _| {
+                s.set_status(format!("替换 {} 处", pending.replaced));
+            });
+        };
+        match key {
+            "escape" | "q" => finish(self, pending, cx),
+            "y" | "l" => {
+                let range = pending.matches[pending.index].clone();
+                let start = (range.start as isize + pending.delta) as usize;
+                let end = (range.end as isize + pending.delta) as usize;
+                let replacement = pending.spec.replacement.clone();
+                pending.delta += replacement.len() as isize - (end - start) as isize;
+                pending.replaced += 1;
+                self.note_edit.update(cx, |s, cx| {
+                    s.set_selected_range(start..end, cx);
+                    s.replace(replacement, window, cx);
+                });
+                pending.index += 1;
+                if key == "l" || pending.index >= len {
+                    finish(self, pending, cx);
+                } else {
+                    let next = pending.matches[pending.index].clone();
+                    let next = (next.start as isize + pending.delta) as usize
+                        ..(next.end as isize + pending.delta) as usize;
+                    self.note_edit
+                        .update(cx, |s, cx| s.set_selected_range(next, cx));
+                    self.pending_substitute = Some(pending);
+                    self.update_substitute_prompt(cx);
+                }
+            }
+            "n" => {
+                pending.index += 1;
+                if pending.index >= len {
+                    finish(self, pending, cx);
+                } else {
+                    let next = pending.matches[pending.index].clone();
+                    let next = (next.start as isize + pending.delta) as usize
+                        ..(next.end as isize + pending.delta) as usize;
+                    self.note_edit
+                        .update(cx, |s, cx| s.set_selected_range(next, cx));
+                    self.pending_substitute = Some(pending);
+                    self.update_substitute_prompt(cx);
+                }
+            }
+            "a" => {
+                // Replace every remaining match back-to-front so the earlier
+                // byte ranges stay valid.
+                let replacement = pending.spec.replacement.clone();
+                let mut ranges: Vec<_> = pending.matches[pending.index..]
+                    .iter()
+                    .map(|range| {
+                        (range.start as isize + pending.delta) as usize
+                            ..(range.end as isize + pending.delta) as usize
+                    })
+                    .collect();
+                ranges.reverse();
+                let remaining = ranges.len();
+                for range in ranges {
+                    self.note_edit.update(cx, |s, cx| {
+                        s.set_selected_range(range, cx);
+                        s.replace(replacement.clone(), window, cx);
+                    });
+                }
+                pending.replaced += remaining;
+                finish(self, pending, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+        true
     }
 
     fn apply_vim_action(&mut self, action: VimAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -2161,6 +2504,27 @@ impl NoteBrowser {
                     self.set_vim_mode(VimMode::Normal, cx);
                 }
             }
+            VimAction::ReplaceChar { ch, count } => {
+                let text = self.vim_text(cx);
+                let cursor = self.note_edit.read(cx).cursor();
+                let mut end = cursor;
+                let mut replaced = 0;
+                for (offset, c) in text[cursor..].char_indices() {
+                    if replaced >= count || c == '\n' {
+                        break;
+                    }
+                    end = cursor + offset + c.len_utf8();
+                    replaced += 1;
+                }
+                if replaced > 0 {
+                    let replacement = ch.to_string().repeat(replaced);
+                    self.note_edit.update(cx, |s, cx| {
+                        s.set_selected_range(cursor..end, cx);
+                        s.replace(replacement, window, cx);
+                        s.set_selected_range(cursor..cursor, cx);
+                    });
+                }
+            }
             VimAction::Repeat => {
                 if let Some(change) = self.vim_last_change.clone() {
                     match change {
@@ -2208,8 +2572,11 @@ impl NoteBrowser {
         self.sync_vim_cursor_shape(cx);
         self.vim_anchor = None;
         self.vim_insert_snapshot = None;
+        self.pending_substitute = None;
         self.note_edit
             .update(cx, |state, cx| state.set_submit_on_enter(false, cx));
+        self.note_edit
+            .update(cx, |state, cx| state.close_search(cx));
         self.refocus_after_editor_closed(window, cx);
     }
 
@@ -2292,6 +2659,10 @@ impl NoteBrowser {
             s.prot_input = text;
             s.try_unlock_note();
         });
+        if self.state.read(cx).note_locked {
+            // Wrong password: keep the caret in the field for a retry.
+            self.pending_gate_focus = true;
+        }
     }
 
     /// Reader-password dialog: collect the three fields into AppState and
@@ -2484,6 +2855,8 @@ impl NoteBrowser {
                                 view.pending_dialog = AppDialog::None;
                                 true
                             } else {
+                                // Keep the keyboard in the form for a retry.
+                                view.rp_dialog_focused.set(false);
                                 cx.notify();
                                 false
                             }
@@ -2668,7 +3041,7 @@ impl NoteBrowser {
         });
     }
 
-    /// Modal for a global search query (⌘⌥F). Enter applies the query and
+    /// Modal for a global search query (⌘F). Enter applies the query and
     /// closes; Esc/Cancel leaves the current filter untouched.
     fn open_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let browser = cx.entity().downgrade();
@@ -2676,22 +3049,28 @@ impl NoteBrowser {
         // Prefill with the active query so it can be edited or cleared.
         let initial = self.state.read(cx).search.clone();
         input.update(cx, |i, cx| i.set_value(initial, window, cx));
+        self.search_dialog_focused.set(false);
+        let focused = self.search_dialog_focused.clone();
         window.open_dialog(cx, move |dialog, window, cx| {
-            let handle = input.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
+            // Focus the query field on the first build only; the builder runs
+            // again on layer rebuilds and must not steal focus back.
+            if !focused.replace(true) {
+                let handle = input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
             let browser_ok = browser.clone();
             let browser_cancel = browser.clone();
             let browser_close = browser.clone();
             let input_field = input.clone();
             let input_ok = input.clone();
             dialog
-                .title("搜索笔记")
+                .title("搜索全部笔记")
                 .w(px(420.))
                 .content(move |content, _window, _cx| {
                     content
                         .child(form_row("查询", input_field.clone()))
                         .child(hint_line(
-                            "输入关键词后回车搜索全部笔记；留空回车则清除筛选。",
+                            "在所有笔记本中搜索标题与正文；留空回车则清除筛选。",
                         ))
                 })
                 .footer(
@@ -3008,7 +3387,9 @@ impl Render for NoteBrowser {
             .on_action(cx.listener(Self::focus_body))
             .on_action(cx.listener(Self::toggle_edit))
             .on_action(cx.listener(Self::global_search))
+            .on_action(cx.listener(Self::propagated_search))
             .on_action(cx.listener(Self::find_in_note))
+            .on_action(cx.listener(Self::find_next_in_note))
             .on_action(cx.listener(Self::settings_clicked))
             .size_full()
             .flex()
@@ -3514,6 +3895,9 @@ impl NoteBrowser {
                                             this.gate_input.update(cx, |input, cx| {
                                                 input.set_value("", window, cx)
                                             });
+                                            this.pending_gate_focus = true;
+                                            let handle = this.gate_input.read(cx).focus_handle(cx);
+                                            window.focus(&handle, cx);
                                             this.gate_epoch_seen =
                                                 this.state.read(cx).prot_gate_epoch;
                                         }
@@ -3742,7 +4126,6 @@ impl NoteBrowser {
                 .into_any_element();
         }
         let title = state.note_title.clone();
-        let body = state.note_body.clone();
         let editing = state.editing;
         let has_conflict = state.selected_note_conflict;
         let vim_mode = state.config.vim_mode;
@@ -3962,7 +4345,24 @@ impl NoteBrowser {
                     )
                     .px_4()
                     .py_3()
-                    .child(render_markdown(&body, &resource_dir))
+                    .child({
+                        let scroll = self.preview_scroll.clone();
+                        let dir = resource_dir.clone();
+                        TextView::new(&self.preview_text)
+                            .image_source(move |uri: &SharedUri| image_source_for(uri, &dir))
+                            .on_link_click(|url, _, _, cx| cx.open_url(url))
+                            .on_reveal(move |line, _, _| {
+                                let viewport = scroll.bounds();
+                                let mut offset = scroll.offset();
+                                if line.bottom() > viewport.bottom() {
+                                    offset.y -= line.bottom() - viewport.bottom();
+                                } else if line.top() < viewport.top() {
+                                    offset.y += viewport.top() - line.top();
+                                }
+                                scroll.set_offset(offset);
+                            })
+                            .into_any_element()
+                    })
                     .into_any_element()
             })
             .into_any_element()
@@ -4210,14 +4610,19 @@ fn ok_line(msg: String) -> gpui_kit::AnyElement {
 /// by app.rs to absolute paths, so `image_source` routes those through
 /// `Resource::Path`; `data:` URLs decode inline; http(s) URLs keep the
 /// document's own URI handling (and degrade to links when the load fails).
-fn render_markdown(body: &str, resource_dir: &Path) -> gpui_kit::AnyElement {
-    let dir = resource_dir.to_path_buf();
-    gpui_kit::base::TextView::markdown("note-body", body.to_string())
-        .image_source(move |uri: &SharedUri| -> ImageSource { image_source_for(uri, &dir) })
-        .on_link_click(|url, _, _, cx| {
-            cx.open_url(url);
-        })
-        .into_any_element()
+/// Every case-insensitive match of the literal `query`, as byte ranges of
+/// `text`. The query is escaped, so punctuation has no regex meaning.
+fn find_matches(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let Ok(re) = regex::RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(true)
+        .build()
+    else {
+        return Vec::new();
+    };
+    re.find_iter(text).map(|m| m.start()..m.end()).collect()
 }
 
 /// Resolve one document image URL to an [`ImageSource`].
@@ -4412,6 +4817,16 @@ pub fn gpui_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_matches_is_case_insensitive_and_literal() {
+        let text = "Alpha alpha (a.b)";
+        assert_eq!(find_matches(text, "ALPHA"), vec![0..5, 6..11]);
+        assert_eq!(find_matches(text, "a.b"), vec![13..16]);
+        assert_eq!(find_matches(text, "(a.b)"), vec![12..17]);
+        assert!(find_matches(text, "").is_empty());
+        assert!(find_matches(text, "zzz").is_empty());
+    }
 
     /// Build a minimal single-font sfnt blob whose `name` table carries one
     /// Windows (platform 3) family name.

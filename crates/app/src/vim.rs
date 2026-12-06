@@ -92,6 +92,10 @@ pub struct SubSpec {
     pub replacement: String,
     /// `g` flag: replace every occurrence per line, not just the first.
     pub global: bool,
+    /// `i` flag: match ASCII/Unicode case-insensitively.
+    pub case_insensitive: bool,
+    /// `c` flag: ask before each replacement.
+    pub confirm: bool,
     /// `:'<,'>s` prefix: the range comes from the active visual selection.
     pub selection_range: bool,
 }
@@ -193,6 +197,11 @@ pub enum VimAction {
     },
     /// `:s` / `:%s` / `:n1,n2s`.
     Substitute(SubSpec),
+    /// `r{char}`: replace `count` characters under the cursor.
+    ReplaceChar {
+        ch: char,
+        count: usize,
+    },
     /// `.` - replay the last change.
     Repeat,
     /// A command line the layer does not understand; the message is shown
@@ -378,6 +387,22 @@ pub fn translate(mode: VimMode, pending: &mut String, key: &str, ctrl: bool) -> 
         pending.clear();
         return Swallow;
     };
+
+    // `r{char}`: pending is `r` or `r<count>` after the first `r`.
+    if pending.starts_with('r') && !mode.is_visual() {
+        let count = pending[1..].parse::<usize>().unwrap_or(1).max(1);
+        pending.clear();
+        return ReplaceChar { ch, count };
+    }
+    if ch == 'r' && !mode.is_visual() && pending.chars().all(|c| c.is_ascii_digit()) {
+        let count = pending_count(pending);
+        pending.clear();
+        pending.push('r');
+        if count > 1 {
+            pending.push_str(&count.to_string());
+        }
+        return Pending;
+    }
 
     // Visual text objects: `i`/`a` followed by `w` or `p`.
     if mode.is_visual() {
@@ -750,8 +775,19 @@ pub fn parse_substitute(body: &str) -> Result<SubSpec, String> {
     let pattern = parts[0].clone();
     let replacement = parts[1].clone();
     let flags = parts.get(2).cloned().unwrap_or_default();
-    if !flags.is_empty() && flags != "g" {
-        return Err(format!("unsupported substitute flags `{flags}`"));
+    let mut global = false;
+    let mut confirm = false;
+    let mut case_insensitive = false;
+    for flag in flags.chars() {
+        match flag {
+            'g' => global = true,
+            'c' => confirm = true,
+            'i' => case_insensitive = true,
+            'I' => case_insensitive = false,
+            other => {
+                return Err(format!("unsupported substitute flag `{other}`"));
+            }
+        }
     }
     if pattern.is_empty() {
         return Err("empty substitute pattern".into());
@@ -762,7 +798,9 @@ pub fn parse_substitute(body: &str) -> Result<SubSpec, String> {
         whole,
         pattern,
         replacement,
-        global: flags == "g",
+        global,
+        case_insensitive,
+        confirm,
         selection_range: false,
     })
 }
@@ -1627,6 +1665,22 @@ pub fn substitute_matches(text: &str, spec: &SubSpec) -> Vec<(std::ops::Range<us
             text.len()
         };
         let content = &text[start..end];
+        if spec.case_insensitive {
+            let Ok(re) = regex::RegexBuilder::new(&regex::escape(&spec.pattern))
+                .case_insensitive(true)
+                .build()
+            else {
+                return out;
+            };
+            let limit = if spec.global { usize::MAX } else { 1 };
+            for found in re.find_iter(content).take(limit) {
+                out.push((
+                    start + found.start()..start + found.end(),
+                    spec.replacement.clone(),
+                ));
+            }
+            continue;
+        }
         let mut from = 0;
         while from <= content.len() {
             let Some(rel) = content[from..].find(&spec.pattern) else {
@@ -1923,6 +1977,11 @@ mod tests {
         assert_eq!(spec.pattern, "a/b");
         assert_eq!(spec.replacement, "c");
 
+        let spec = parse_substitute("s/foo/bar/gi").unwrap();
+        assert!(spec.global && spec.case_insensitive && !spec.confirm);
+        let spec = parse_substitute("s/foo/bar/gc").unwrap();
+        assert!(spec.global && spec.confirm && !spec.case_insensitive);
+
         assert!(parse_substitute("s/a").is_err());
         assert!(parse_substitute("s/a/b/z").is_err());
         assert!(parse_substitute("0,2s/a/b/").is_err());
@@ -1941,6 +2000,8 @@ mod tests {
                 pattern: "a".into(),
                 replacement: "b".into(),
                 global: true,
+                case_insensitive: false,
+                confirm: false,
                 selection_range: false,
             })
         );
@@ -2092,6 +2153,8 @@ mod tests {
             pattern: "a".into(),
             replacement: "x".into(),
             global: false,
+            case_insensitive: false,
+            confirm: false,
             selection_range: false,
         };
         let hits = substitute_matches(text, &spec);
@@ -2110,11 +2173,43 @@ mod tests {
             end: Some(2),
             whole: false,
             global: true,
-            ..spec
+            ..spec.clone()
         };
         let hits = substitute_matches(text, &ranged);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, 5..6);
+
+        let ci = SubSpec {
+            pattern: "A".into(),
+            case_insensitive: true,
+            ..spec.clone()
+        };
+        let hits = substitute_matches("a A", &ci);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 0..1);
+        let ci_global = SubSpec { global: true, ..ci };
+        assert_eq!(substitute_matches("a A", &ci_global).len(), 2);
+    }
+
+    #[test]
+    fn replace_char_consumes_the_next_key() {
+        let mut p = String::new();
+        assert_eq!(translate(VimMode::Normal, &mut p, "r", false), Pending);
+        assert_eq!(
+            translate(VimMode::Normal, &mut p, "x", false),
+            ReplaceChar { ch: 'x', count: 1 }
+        );
+        assert!(p.is_empty());
+
+        let mut p = String::new();
+        assert_eq!(translate(VimMode::Normal, &mut p, "3", false), Swallow);
+        assert_eq!(translate(VimMode::Normal, &mut p, "r", false), Pending);
+        assert_eq!(
+            translate(VimMode::Normal, &mut p, "你", false),
+            ReplaceChar {
+                ch: '你', count: 3
+            }
+        );
     }
 
     #[test]
@@ -2360,6 +2455,8 @@ mod tests {
                 pattern: "a".into(),
                 replacement: "b".into(),
                 global: false,
+                case_insensitive: false,
+                confirm: false,
                 selection_range: true,
             })
         );

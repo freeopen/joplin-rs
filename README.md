@@ -95,8 +95,9 @@ recently opened note; falls back to the newest note) and syncs on launch.
 | Focus note body | `Cmd+2` | `Ctrl+2` |
 | Focus notes list | `Cmd+3` | `Ctrl+3` |
 | Quit (syncs pending changes first) | `Cmd+Q` | `Ctrl+Q` |
-| Find in current note | `Cmd+F` | `Ctrl+F` |
-| Search all notes | `Cmd+Option+F` | `Ctrl+Alt+F` |
+| Search all notes (title and body) | `Cmd+F` | `Ctrl+F` |
+| Find next in the current note (uses the search term) | `Cmd+G` | `Ctrl+G` |
+| Find in current note (first match) | `Cmd+Option+F` | `Ctrl+Alt+F` |
 | Toggle edit/preview for the open note | `Cmd+E` | `Ctrl+E` |
 | Settings | `Cmd+,` | `Ctrl+,` |
 | Sync | `Cmd+R` | `Ctrl+R` |
@@ -137,8 +138,11 @@ character underneath (cursor color block, editor-background glyph).
 
 Supported: `Esc`, `i a I A o O`, `h j k l w b 0 $ gg G`, counts (`3j`, `12G`,
 `2dd`, `3x`, `d2w`), `Ctrl-f/b/d/u` page and half-page motions, `x dd yy dw d$`,
-`p P`, `u`/`Ctrl-r`, `.`, `/word ?word n N`, `:w :q :wq :x`, `ZZ`, and
-substitutions (`:%s/old/new/g`, `:2,5s/old/new/g`, `:s/old/new[/g]`).
+`p P`, `u`/`Ctrl-r`, `.`, `r{char}` (with count), `/word ?word n N`,
+`:w :q :wq :x`, `ZZ`, and substitutions (`:%s/old/new/g`,
+`:2,5s/old/new/g`, `:s/old/new[/g]`). Substitute flags: `g` replaces every
+match on a line, `i` matches case-insensitively, and `c` asks `y/n/a/q/l`
+before each replacement.
 
 Visual modes: `v` (character, includes the cursor character), `V` (line), and
 `Ctrl-v` (block; `Ctrl-q` also works where Ctrl-v is paste). All three support
