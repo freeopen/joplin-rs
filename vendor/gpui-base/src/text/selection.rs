@@ -1,5 +1,39 @@
 use std::ops::Range;
 
+use gpui::{Pixels, Point, TextLayout, point};
+
+/// The leading edge of the glyph at the byte `index`.
+///
+/// [`TextLayout::position_for_index`] treats an index on a soft-wrap boundary
+/// as the end of the row before it. That index is the byte offset of the first
+/// glyph on the next row, so selection geometry must place it at the start of
+/// that row instead. Indices that are not soft-wrap boundaries keep the
+/// layout's existing semantics, including the end of a physical line or the
+/// final row.
+pub(crate) fn glyph_position_for_index(layout: &TextLayout, index: usize) -> Option<Point<Pixels>> {
+    let origin = layout.bounds().origin;
+    let line_height = layout.line_height();
+    let mut line_start = 0;
+
+    for line in layout.line_layouts() {
+        let line_end = line_start + line.len();
+        if index >= line_start && index <= line_end {
+            let index_in_line = index - line_start;
+            for (row, boundary) in line.wrap_boundaries.iter().enumerate() {
+                let boundary_index =
+                    line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+                if index_in_line == boundary_index {
+                    return Some(point(origin.x, origin.y + line_height * (row + 1) as f32));
+                }
+            }
+            return layout.position_for_index(index);
+        }
+        line_start = line_end + 1;
+    }
+
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CharType {
     /// a-z, A-Z, 0-9, _

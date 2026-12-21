@@ -6,6 +6,7 @@ use gpui::{
     SharedString, StyledText, TextStyleRefinement, Window, transparent_black,
 };
 
+use crate::text::selection::glyph_position_for_index;
 use crate::{TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
 
 /// Plain text that participates in the window-scoped [`TextSelection`].
@@ -79,8 +80,8 @@ impl SelectableText {
         window: &mut Window,
     ) {
         let (Some(start), Some(end)) = (
-            layout.position_for_index(range.start),
-            layout.position_for_index(range.end),
+            glyph_position_for_index(layout, range.start),
+            glyph_position_for_index(layout, range.end),
         ) else {
             return;
         };

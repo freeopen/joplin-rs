@@ -1643,6 +1643,77 @@ mod tests {
         );
     }
 
+    struct WrappedTableSelectionRoot {
+        text_view: Entity<TextViewState>,
+        style: TextViewStyle,
+    }
+
+    impl Render for WrappedTableSelectionRoot {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(75.))
+                .child(crate::TextSelectionLayer)
+                .child(TextView::new(&self.text_view).style(self.style.clone()))
+        }
+    }
+
+    #[gpui::test]
+    fn table_cell_wrapped_row_selection_includes_its_first_character(cx: &mut TestAppContext) {
+        const CELL_BACKGROUND: u32 = 0x11aa77;
+
+        cx.update(crate::init);
+        let style = TextViewStyle::default()
+            .with_table_cell(StyleRefinement::default().bg(gpui::rgb(CELL_BACKGROUND)));
+        let (view, cx) = cx.add_window_view(|_, cx| WrappedTableSelectionRoot {
+            text_view: cx.new(|cx| TextViewState::markdown("| h |\n| --- |\n| aaaa bbbb |", cx)),
+            style,
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+
+        let background: gpui::Background = gpui::rgb(CELL_BACKGROUND).into();
+        let scale = cx.update(|window, _| window.scale_factor());
+        let mut cells: Vec<_> = cx
+            .update(|window, _| window.painted_quads())
+            .into_iter()
+            .filter(|quad| quad.background == background)
+            .map(|quad| {
+                (
+                    quad.bounds.left().0,
+                    quad.bounds.top().0,
+                    quad.bounds.size.width.0,
+                    quad.bounds.size.height.0,
+                )
+            })
+            .collect();
+        cells.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(cells.len(), 2, "header and body cell backgrounds");
+        let (header, body) = (cells[0], cells[1]);
+        let body_left = body.0 / scale;
+        let body_top = body.1 / scale;
+        let body_width = body.2 / scale;
+        let body_height = body.3 / scale;
+        let header_height = header.3 / scale;
+        // The header stays on one line; the body cell wraps onto two, so the
+        // extra cell height is exactly one visual row.
+        assert!(body_height > header_height, "{body:?} in {header:?}");
+        let line_height = body_height - header_height;
+        let second_row_center = body_top + 7. + line_height + line_height / 2.;
+        let start = point(px(body_left + 12.), px(second_row_center));
+        let end = point(px(body_left + body_width - 1.), px(second_row_center));
+
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+
+        let selected = view.read_with(cx, |root, cx| root.text_view.read(cx).selected_text());
+        assert_eq!(
+            selected.trim(),
+            "bbbb",
+            "selection on the wrapped row must include its first character"
+        );
+    }
+
     struct InlineImageTextViewTestRoot {
         text_view: Entity<TextViewState>,
     }

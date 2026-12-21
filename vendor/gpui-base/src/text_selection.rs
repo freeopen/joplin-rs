@@ -14,6 +14,7 @@ use gpui::{
     Style, Subscription, TextLayout, TouchDragEvent, TouchPhase, WeakEntity, Window, point, px,
 };
 
+use crate::text::selection::glyph_position_for_index;
 use crate::text_boundary::{line_range_at, word_range_at};
 use crate::touch_selection::{
     EdgeDrag, SelectionEdge, TouchHandle, TouchSelectionSnapshot, caret_in_view,
@@ -457,7 +458,7 @@ fn project_ranges(
     }
 }
 
-fn selection_range_for_run(
+pub(crate) fn selection_range_for_run(
     run: &TextSelectionRun,
     selection_start: Point<Pixels>,
     selection_end: Point<Pixels>,
@@ -488,7 +489,7 @@ fn selection_range_for_run(
     let mut range = None;
     for (offset, character) in run.text.char_indices() {
         let next_offset = offset + character.len_utf8();
-        let Some(position) = run.layout.position_for_index(offset) else {
+        let Some(position) = glyph_position_for_index(&run.layout, offset) else {
             continue;
         };
 
@@ -552,8 +553,8 @@ fn points_for_multi_click(
         return None;
     }
     Some((
-        run.layout.position_for_index(range.start)?,
-        run.layout.position_for_index(range.end)?,
+        glyph_position_for_index(&run.layout, range.start)?,
+        glyph_position_for_index(&run.layout, range.end)?,
     ))
 }
 

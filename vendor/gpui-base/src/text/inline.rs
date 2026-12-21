@@ -22,7 +22,7 @@ use crate::{
     text::TextViewMultiClickKind,
     text::node::LinkMark,
     text::range_highlight::RevealAt,
-    text::selection::word_range_at,
+    text::selection::{glyph_position_for_index, word_range_at},
     text::state::LineSpan,
     text::text_view::{LinkClickHandlerFn, handle_link_click},
     text_selection::text_rows_extent,
@@ -639,7 +639,7 @@ impl Inline {
         let mut offset = 0;
         let mut chars = self.text.chars().peekable();
         while let Some(c) = chars.next() {
-            let Some(pos) = text_layout.position_for_index(offset) else {
+            let Some(pos) = glyph_position_for_index(text_layout, offset) else {
                 offset += c.len_utf8();
                 continue;
             };
@@ -746,11 +746,11 @@ impl Inline {
         let line_height = text_layout.line_height();
         Some((
             crate::touch_selection::caret_line_box(
-                text_layout.position_for_index(start)?,
+                glyph_position_for_index(text_layout, start)?,
                 line_height,
             ),
             crate::touch_selection::caret_line_box(
-                text_layout.position_for_index(end)?,
+                glyph_position_for_index(text_layout, end)?,
                 line_height,
             ),
         ))
@@ -769,10 +769,10 @@ impl Inline {
         if end < start {
             std::mem::swap(&mut start, &mut end);
         }
-        let Some(start_position) = text_layout.position_for_index(start) else {
+        let Some(start_position) = glyph_position_for_index(text_layout, start) else {
             return;
         };
-        let Some(end_position) = text_layout.position_for_index(end) else {
+        let Some(end_position) = glyph_position_for_index(text_layout, end) else {
             return;
         };
 
@@ -1696,6 +1696,83 @@ mod range_highlight_tests {
         assert_eq!(across.len(), 2, "{across:?}");
         assert_eq!(across[0].1, rows[0].1);
         assert_eq!((across[1].0, across[1].2), (px(0.), 1));
+    }
+
+    fn wrapped_layout(text: &'static str, wrap_width: f32) -> TextLayout {
+        let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
+        in_prepaint(&mut app, move |window, cx| {
+            let style = TextStyle {
+                font_family: BODY.into(),
+                font_size: px(16.).into(),
+                ..Default::default()
+            };
+            let styled = StyledText::new(SharedString::from(text)).with_runs(text_runs(
+                text.len(),
+                &style,
+                &[],
+            ));
+            let layout = styled.layout().clone();
+            let mut element = styled.into_any_element();
+            element.layout_as_root(
+                size(
+                    AvailableSpace::Definite(px(wrap_width)),
+                    AvailableSpace::MinContent,
+                ),
+                window,
+                cx,
+            );
+            element.prepaint_at(point(px(7.), px(11.)), window, cx);
+            layout
+        })
+    }
+
+    #[test]
+    fn wrapped_row_first_glyph_position_starts_the_next_row() {
+        let text = "aaaa bbbb cccc";
+        let layout = wrapped_layout(text, 45.);
+        let bbbb = text.find("bbbb").unwrap();
+
+        let layout_position = layout.position_for_index(bbbb).unwrap();
+        assert_eq!(
+            layout_position.y,
+            layout.bounds().origin.y,
+            "the layout API reports the wrap boundary at the end of the previous row"
+        );
+
+        let position = glyph_position_for_index(&layout, bbbb).unwrap();
+        assert_eq!(
+            position,
+            point(
+                layout.bounds().origin.x,
+                layout.bounds().origin.y + layout.line_height()
+            )
+        );
+        assert_eq!(
+            glyph_position_for_index(&layout, bbbb + 1),
+            layout.position_for_index(bbbb + 1)
+        );
+        assert_eq!(
+            glyph_position_for_index(&layout, text.len()),
+            layout.position_for_index(text.len())
+        );
+    }
+
+    #[test]
+    fn selection_on_a_wrapped_row_includes_its_first_character() {
+        let text = "aaaa bbbb cccc";
+        let layout = wrapped_layout(text, 45.);
+        let origin = layout.bounds().origin;
+        let line_height = layout.line_height();
+        let row_center = origin.y + line_height + line_height.half();
+        let start = point(origin.x, row_center);
+        let end = point(origin.x + px(12.), row_center);
+        let run =
+            crate::TextSelectionRun::new(SharedString::from(text), layout.clone(), layout.bounds());
+
+        assert_eq!(
+            crate::text_selection::selection_range_for_run(&run, start, end),
+            Some(text.find("bb").unwrap()..text.find("bb").unwrap() + 2)
+        );
     }
 
     #[test]

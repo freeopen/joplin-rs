@@ -1,7 +1,7 @@
 # gpui-base local patch
 
 This directory vendors `gpui-base 0.7.3` from the `gpui-kit` project
-(https://github.com/longbridge/gpui-kit, Apache-2.0) with two local changes:
+(https://github.com/longbridge/gpui-kit, Apache-2.0) with three local changes:
 
 ## Native block cursor
 
@@ -41,11 +41,36 @@ crashed the app as soon as the editor was mounted.
 - `src/input/mod.rs`
   - re-exports `char_byte_range`
 
+## Selection geometry at soft-wrap boundaries
+
+`gpui-pre`'s `TextLayout::position_for_index` maps an index on a soft-wrap
+boundary to the end of the previous visual row, even though that byte index is
+the first glyph of the next row. Selection code used that position directly, so
+selecting a wrapped row (for example a narrow Markdown table cell in preview)
+dropped its first character: the selection started at the second character and
+copying lost the first.
+
+- `src/text/selection.rs`
+  - adds `glyph_position_for_index`, which maps a non-final wrap boundary to
+    the start of the next row and otherwise delegates to
+    `TextLayout::position_for_index`
+- `src/text_selection.rs`
+  - `selection_range_for_run` and `points_for_multi_click` use the helper
+- `src/text/inline.rs`
+  - inline selection layout, painting, and touch edges use the helper
+- `src/selectable_text.rs`
+  - painted selection ranges use the helper
+
+Hit-testing (`TextLayout::index_for_position`) and non-selection layout calls
+are unchanged. Keep this helper selection-specific: it preserves the layout
+API's end-of-row semantics for physical newlines and the final row.
+
 Everything else is upstream 0.7.3. The workspace applies this copy through
 `[patch.crates-io]` in the root `Cargo.toml`.
 
-When upgrading gpui-base, reapply the two changes above. Do not replace this
+When upgrading gpui-base, reapply the three changes above. Do not replace this
 directory wholesale without checking that the block cursor still renders,
-blinks, and inverts the character. The `char_byte_range` helper must keep
-working in byte space: a char index there silently breaks every non-ASCII
+blinks, and inverts the character, and that dragging a selection across a
+wrapped row includes its first character. The `char_byte_range` helper must
+keep working in byte space: a char index there silently breaks every non-ASCII
 note.
